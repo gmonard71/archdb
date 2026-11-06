@@ -1,0 +1,2041 @@
+#!/usr/bin/env python3
+
+# TODO
+# - sort the output of nodes, partitions (default first?), switches, fields, etc.
+# - save db as file only when updated
+# - add an option to return the number of ports of a switch (or provide a dedicated field)
+# - verify switch port or node field is defined when defining a swich port connection
+# - clean a cluster
+# - check a cluster or a partition, a switch (for multiple gateway)
+# - list fields, tags, status, partitions
+# - list fields in a node/cluster/partition, check if all fields are defined
+# - export/import (yaml)
+# - git diff/pull/push (including with export of the database to a comprehensive yaml file)
+# - use default database
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections import OrderedDict
+# ThreadingHTTPServer requires python >= 3.7
+import argparse
+import os
+import sys
+import yaml
+import ipaddress
+import subprocess
+import re
+import json
+
+partitionDefaultName='default'
+statusDefault='status is not set'
+empty='empty'
+
+class ValueAction(argparse.Action):
+    """specific action to return at most 2 argument values:
+       - 1st argument: 'action' if in the list of possible action
+       - 2st argument: 'value'
+
+       Examples:
+          "add"    -> action: 'add', value: None
+          "add 24" -> action: 'add', value: 24
+          "24"     -> action:  None, value: 24
+    """
+    def __init__(self, option_strings, dest, nargs=None, **kwargs):
+       #if nargs is not None:
+       #    raise ValueError("nargs not allowed")
+        super().__init__(option_strings, dest, nargs=nargs, **kwargs)
+    def __call__(self, parser, namespace, values, option_string=None):
+       #print('ValueAction: %r %r %r' % (namespace, values, option_string))
+       #setattr(namespace, self.dest, values)
+        setattr(namespace, 'action', None)
+        setattr(namespace, 'value', None)
+        if len(values) == 1:
+            if values[0] in ['add','list','clean','del', 'desc', 'desc-full', 'check']:
+                setattr(namespace, 'action', values[0])
+            else:
+                setattr(namespace, 'value', values[0])
+        if len(values) == 2:
+            setattr(namespace, 'action', values[0])
+            setattr(namespace, 'value', values[1])
+
+def myparsing():
+    parser = argparse.ArgumentParser(description='archdb')
+
+    # main group:
+    # --cluster
+    # --subnet
+    # --user
+    # --group
+    # --git
+
+    parser.add_argument('-v','--verbose',action='store_true',default=False)
+    parser.add_argument('-f','--force',action='store_true',default=False,help="enforce some commands")
+
+    parser.add_argument('--db',action='store',help="Database to load/save",default=DB.defaultLocation())
+
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--export',choices=['yaml'])
+    group.add_argument('--import',dest='imp',action='store',help='YAML file with information to import')
+    group.add_argument('--webserver', default=False, action=argparse.BooleanOptionalAction, help="Runs a read only webserver")
+    parser.add_argument('--webserver-listen-address', default='localhost')
+    parser.add_argument('--webserver-listen-port', default='6080', type=int)
+
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('-c','--cluster',nargs='?',const=True)
+    group.add_argument('-s','--subnet',nargs='?',const=True)
+   #group.add_argument('-U','--user',nargs='?',const=True)
+   #group.add_argument('-G','--group',nargs='?',const=True)
+    group.add_argument('-g','--git',choices=['init','add','diff','wdiff','commit','pull','push','status','restore','restore-staged'])
+
+    # --cluster subgroup
+    parser.add_argument('-p','--partition',nargs='?',const=True)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--attach')
+    group.add_argument('--detach')
+
+    parser.add_argument('-n','--node',nargs='?',const=True)
+    parser.add_argument('-F','--field',nargs=2) # {get,set,unset} fieldname [args.value]
+
+    parser.add_argument('-S','--switch',nargs='?',const=True)
+    parser.add_argument('-P','--port',nargs='?',const=True)
+
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--set-empty',action='store_true')
+    group.add_argument('--from-node',nargs=2)
+    group.add_argument('--from-switch',nargs=2)
+    group.add_argument('--to-uplink',action='store_true')
+    group.add_argument('--from-mgmt',nargs=1)
+
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--status',choices=['get','set','unset'])
+    group.add_argument('-t','--tag','--tags',choices=['get','set','add','del','unset'])
+    group.add_argument('--ip-list',choices=['free','gateway','used','reserved','all','status'])
+
+    parser.add_argument('value',action=ValueAction,nargs='*')
+
+    # --subnet subgroup
+    parser.add_argument('-i','--ip')
+
+    args= parser.parse_args()
+   #print(args)
+   #sys.exit(0)
+    return args
+
+def message(msg):
+    if args.verbose: print('--verbose--> ',msg,' <-----')
+
+class Clusters:
+    """list of clusters"""
+    def scan_actions(args):
+        if args.cluster is None: return
+        if args.partition is not None: return
+        if args.node is not None: return
+        if args.switch is not None: return
+
+        if args.cluster == 'list': Clusters.action_list(args)
+       #if args.cluster == 'clean': Clusters.action_clean(args)
+
+        if args.action == 'add': Clusters.action_add(args)
+        if args.action == 'del': Clusters.action_del(args)
+        if args.action == 'desc': Clusters.action_desc(args)
+        if args.action == 'desc-full': Clusters.action_descfull(args)
+        if args.action == 'check': Clusters.action_check(args)
+
+        if args.status == 'get': Clusters.status_get(args)
+        if args.status == 'set': Clusters.status_set(args)
+        if args.status == 'unset': Clusters.status_unset(args)
+
+        if args.tag == 'get': Clusters.tags_get(args)
+        if args.tag == 'set': Clusters.tags_set(args)
+        if args.tag == 'add': Clusters.tags_add(args)
+        if args.tag == 'del': Clusters.tags_del(args)
+        if args.tag == 'unset': Clusters.tags_unset(args)
+
+    def action_list(args):
+        """list/print the name of each cluster, one per line"""
+        for cluster in Cluster.iter():
+            print(cluster.name)
+
+    def action_clean(args): # TODO
+        message("cluster clean")
+        # remove empty partition for a given cluster
+        # remove empty node fields (if empty for all nodes in all clusters)
+
+    def action_add(args):
+        """add a new cluster"""
+        message("cluster {} add".format(args.cluster))
+
+        if Cluster.select(name=args.cluster,check_error=False) is not None:
+            message("Warning: cluster {} already defined. Skipping...".format(args.cluster))
+        else:
+            clusterid = Cluster.insert(args.cluster)
+            partitionid = Partition.insert(clusterid,partitionDefaultName)
+
+    def action_del(args):
+        """remove a cluster.
+           default: remove if empty (no partition, no nodes)
+           if force: remove all nodes and all partitions also"""
+        message("cluster {} del".format(args.cluster))
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        if args.force:
+            # 1) remove all nodes
+            for node in Node.clusterSubset(clusterid):
+                nodeid, x = Node.select(clusterid, id=node.id)
+                Node.delete(nodeid)
+            # 2) remove all partitions
+            for partition in Partition.clusterSubset(clusterid):
+                partitionid, x = Partition.select(clusterid, id=partition.id)
+                Partition.delete(partitionid)
+            # 3) remove the cluster
+            Cluster.delete(clusterid)
+        else:
+            # check if cluster is empty
+            # (empty = 1 partition (default partition) and 0 node)
+            if len(Partition.clusterSubset(clusterid)) > 1 or len(Node.clusterSubset(clusterid)) > 0:
+                print("Error: Cannot remove non empty cluster. Use --force to remove all partitions also")
+                sys.exit(1)
+            # delete default partition
+            for partition in Partition.clusterSubset(clusterid):
+                partitionid, x = Partition.select(clusterid, id=partition.id)
+                Partition.delete(partitionid)
+            Cluster.delete(clusterid)
+
+    def action_desc(args,full=False):
+        message("cluster {} desc".format(args.cluster))
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        clustername, clusterdesc = cluster.yaml(full=full)
+        print(yaml.dump({clustername: clusterdesc},Dumper=yaml.CSafeDumper,default_flow_style=False,sort_keys=False),end='')
+
+    def action_descfull(args):
+        message("cluster {} desc-full".format(args.cluster))
+        Clusters.action_desc(args,full=True)
+
+    def action_check(args): # TODO
+        message("cluster {} check".format(args.cluster))
+
+    def status_get(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        print(cluster.status)
+
+    def status_set(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        if args.value is None:
+            print("Error: please provide of value for status")
+            sys.exit(1)
+        Cluster.update(clusterid,status=args.value)
+
+    def status_unset(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        Cluster.update(clusterid,status=statusDefault)
+
+    def tags_get(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        tags = cluster.yaml(clean=False)[1]['tags']
+        if tags == []: tags = ["Warning: No tag set"]
+        for tag in tags:
+            print(tag)
+
+    def tags_set(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        newtag = yaml.load(args.value,Loader=yaml.CLoader)
+        if type(newtag) != list: newtag = [newtag]
+        Cluster.update(clusterid,tags=newtag)
+
+    def tags_add(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        newtag = yaml.load(args.value,Loader=yaml.CLoader)
+        Cluster.update(clusterid,tags=cluster.tags+[newtag])
+
+    def tags_unset(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        Cluster.update(clusterid,tags=[])
+
+    def tags_del(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        Cluster.update(clusterid,tags=cluster.tags.remove(args.value))
+
+class Partitions:
+    def scan_actions(args):
+        if args.cluster is None: return
+        if args.partition is None: return
+        if args.node is not None: return
+        if args.switch is not None: return
+
+        if args.partition == 'list': Partitions.action_list(args)
+
+        if args.action == 'add': Partitions.action_add(args)
+        if args.action == 'del': Partitions.action_del(args)
+        if args.action == 'desc': Partitions.action_desc(args)
+        if args.action == 'desc-full': Partitions.action_descfull(args)
+
+        if args.tag == 'get': Partitions.tags_get(args)
+        if args.tag == 'set': Partitions.tags_set(args)
+        if args.tag == 'add': Partitions.tags_add(args)
+        if args.tag == 'del': Partitions.tags_del(args)
+        if args.tag == 'unset': Partitions.tags_unset(args)
+
+        if args.attach: Partitions.attach(args)
+        if args.detach: Partitions.detach(args)
+
+    def action_list(args):
+        """list/print the name of each partition within a cluster"""
+        message("partition list")
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        for partition in Partition.clusterSubset(clusterid):
+            print(partition.name)
+
+    def action_add(args):
+        """add a new partition"""
+        message("partition {} add".format(args.partition))
+
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        if Partition.select(clusterid,name=args.partition,check_error=False) is not None:
+            message("Warning: partition {} already defined. Skipping...".format(args.partition))
+        else:
+            partitionid = Partition.insert(clusterid,args.partition)
+
+    def action_del(args):
+        message("partition {} del".format(args.partition))
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        if args.partition == partitionDefaultName:
+            print("Can't remove partition default name '{}'".format(partitionDefaultName))
+            return
+        partitionid, partition = Partition.select(clusterid,name=args.partition)
+        # check if nodes exist in this partition
+        nodes = Node.partitionSubset(partitionid)
+        if len(nodes) > 0:
+            if args.force:
+                # move all nodes from the partition to the default partition
+                defaultPartitionID, defaultPartition = Partition.select(clusterid,name=partitionDefaultName)
+                for nodeid in [ x.id for x in nodes ]:
+                    Node.update(nodeid,partition_id=defaultPartitionID)
+                Partition.delete(partitionid)
+            else:
+                print("Error: Cannot remove non empty partition. Use --force to moving all nodes to the default partition")
+                sys.exit(1)
+        else:
+            Partition.delete(partitionid)
+
+    def action_desc(args,full=False):
+        message("partition {} desc".format(args.partition))
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        partitionid, partition = Partition.select(clusterid,name=args.partition)
+        partitionname, partitiondesc = partition.yaml(full=full)
+        print(yaml.dump({partitionname: partitiondesc},Dumper=yaml.CSafeDumper,default_flow_style=False,sort_keys=False),end='')
+
+    def action_descfull(args):
+        message("partition {} desc-full".format(args.partition))
+        Partitions.action_desc(args,full=True)
+
+    def tags_get(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        partitionid, partition = Partition.select(clusterid,name=args.partition)
+        tags = partition.yaml(clean=False)[1]['tags']
+        if tags == []: tags = ["Warning: No tag set"]
+        for tag in tags:
+            print(tag)
+
+    def tags_set(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        partitionid, partition = Partition.select(clusterid,name=args.partition)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        newtag = yaml.load(args.value,Loader=yaml.CLoader)
+        if type(newtag) != list: newtag = [newtag]
+        Partition.update(partitionid,tags=newtag)
+
+    def tags_add(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        partitionid, partition = Partition.select(clusterid,name=args.partition)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        newtag = yaml.load(args.value,Loader=yaml.CLoader)
+        Partition.update(partitionid,tags=partition.tags+[newtag])
+
+    def tags_unset(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        partitionid, partition = Partition.select(clusterid,name=args.partition)
+        Partition.update(partitionid,tags=[])
+
+    def tags_del(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        partitionid, partition = Partition.select(clusterid,name=args.partition)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        Partition.update(partitionid,tags=partition.tags.remove(args.value))
+
+    def attach(args):
+        """attach a node to a partition"""
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        partitionid, partition = Partition.select(clusterid,name=args.partition)
+        if args.attach is None:
+            print("Error: please provide a hostname to attach in argument")
+            sys.exit(1)
+        nodeid, node = Node.select(clusterid,name=args.attach)
+        Node.update(nodeid,partition_id=partitionid)
+
+    def detach(args):
+        """detach a node from a partition (=move it to the default partition)"""
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        partitionid, partition = Partition.select(clusterid,name=args.partition)
+        if args.detach is None:
+            print("Error: please provide a hostname to detach in argument")
+            sys.exit(1)
+        nodeid, node = Node.select(clusterid,name=args.detach)
+        if node.partition_id != partitionid:
+            print("Error: cannot detach node '{}' from partition '{}' since the node does not belong to that partition".format(node.name,partition.name))
+            sys.exit(1)
+        # get the default partition and move the node there
+        partitionid, partition = Partition.select(clusterid,name=partitionDefaultName)
+        Node.update(nodeid,partition_id=partitionid)
+
+class Nodes:
+    def scan_actions(args):
+        if args.cluster is None: return
+        if args.node is None: return
+        if args.switch is not None: return
+
+        if args.node == 'list': Nodes.action_list(args)
+
+        if args.action == 'add': Nodes.action_add(args)
+        if args.action == 'del': Nodes.action_del(args)
+        if args.action == 'desc': Nodes.action_desc(args)
+        if args.action == 'desc-full': Nodes.action_desc(args)
+
+        if args.status == 'get': Nodes.status_get(args)
+        if args.status == 'set': Nodes.status_set(args)
+        if args.status == 'unset': Nodes.status_unset(args)
+
+        if args.tag == 'get': Nodes.tags_get(args)
+        if args.tag == 'set': Nodes.tags_set(args)
+        if args.tag == 'add': Nodes.tags_add(args)
+        if args.tag == 'del': Nodes.tags_del(args)
+        if args.tag == 'unset': Nodes.tags_unset(args)
+
+    def action_list(args):
+        """list/print the name of each node within a cluster"""
+        message("node list")
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        if type(args.partition) != str:
+            # no partition specified: select all
+            for node in Node.clusterSubset(clusterid):
+                print(node.name)
+        else:
+            partitionid, partition = Partition.select(clusterid,name=args.partition)
+            for node in Node.partitionSubset(partitionid):
+                print(node.name)
+
+    def action_add(args):
+        """add a new node in a cluster"""
+        message("node {} add".format(args.node))
+
+        clusterid, cluster = Cluster.select(name=args.cluster)
+
+        if type(args.partition) != str:
+            # no partition specified: choose default
+            partition_name=partitionDefaultName
+        else:
+            partition_name=args.partition
+        partitionid, partition = Partition.select(clusterid,name=partition_name)
+
+        if Node.select(clusterid,name=args.node,check_error=False) is not None:
+            message("Warning: node {} already defined. Skipping...".format(args.node))
+        else:
+            nodeid = Node.insert(clusterid,partitionid,args.node)
+
+    def action_del(args):
+        """remove a node from a cluster"""
+        message("node {} del".format(args.node))
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        nodeid, node = Node.select(clusterid,name=args.node)
+        Node.delete(nodeid)
+
+    def action_desc(args):
+        message("node {} desc".format(args.node))
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        nodeid, node = Node.select(clusterid,name=args.node)
+        fields = Field.nodeSubset(nodeid)
+        nodename, node_yaml = node.yaml()
+        if len(fields) > 0:
+            node_yaml['fields'] = {}
+            for field in fields:
+                node_yaml['fields'][field.name] = field.value
+        print(yaml.dump({nodename: node_yaml},Dumper=yaml.CSafeDumper,default_flow_style=False,sort_keys=False),end='')
+
+    def status_get(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        nodeid, node = Node.select(clusterid,name=args.node)
+        print(node.status)
+
+    def status_set(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        nodeid, node = Node.select(clusterid,name=args.node)
+        if args.value is None:
+            print("Error: please provide of value for status")
+            sys.exit(1)
+        Node.update(nodeid,status=args.value)
+
+    def status_unset(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        nodeid, node = Node.select(clusterid,name=args.node)
+        Node.update(nodeid,status=statusDefault)
+
+    def tags_get(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        nodeid, node = Node.select(clusterid,name=args.node)
+        tags = node.yaml(clean=False)[1]['tags']
+        if tags == []: tags = ["Warning: No tag set"]
+        for tag in tags:
+            print(tag)
+
+    def tags_set(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        nodeid, node = Node.select(clusterid,name=args.node)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        newtag = yaml.load(args.value,Loader=yaml.CLoader)
+        if type(newtag) != list: newtag = [newtag]
+        Node.update(nodeid,tags=newtag)
+
+    def tags_add(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        nodeid, node = Node.select(clusterid,name=args.node)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        newtag = yaml.load(args.value,Loader=yaml.CLoader)
+        Node.update(nodeid,tags=node.tags+[newtag])
+
+    def tags_unset(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        nodeid, node = Node.select(clusterid,name=args.node)
+        Node.update(nodeid,tags=[])
+
+    def tags_del(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        nodeid, node = Node.select(clusterid,name=args.node)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        Node.update(nodeid,tags=node.tags.remove(args.value))
+
+class Switches:
+    def scan_actions(args):
+        if args.cluster is None: return
+        if args.switch is None: return
+        if args.port is not None: return
+
+        if args.switch == 'list': Switches.action_list(args)
+
+        if args.action == 'add': Switches.action_add(args)
+        if args.action == 'del': Switches.action_del(args)
+        if args.action == 'desc': Switches.action_desc(args)
+        if args.action == 'desc-full': Switches.action_descfull(args)
+
+        if args.tag == 'get': Switches.tags_get(args)
+        if args.tag == 'set': Switches.tags_set(args)
+        if args.tag == 'add': Switches.tags_add(args)
+        if args.tag == 'del': Switches.tags_del(args)
+        if args.tag == 'unset': Switches.tags_unset(args)
+
+    def action_list(args):
+        message("switch list")
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        for switch in Switch.clusterSubset(clusterid):
+            print(switch.name)
+
+    def action_add(args):
+        """add a new switch"""
+        message("switch {} add".format(args.switch))
+
+        if args.value is None:
+            print("Error: missing number of ports. Please add the value as argument")
+            sys.exit(1)
+        try:
+            number_of_ports = int(args.value)
+        except:
+            print("Error: the number of ports should be an integer (found '{}')".format(args.value))
+            sys.exit(1)
+        clusterid, cluster = Cluster.select(name=args.cluster)
+
+        if Switch.select(clusterid,name=args.switch,check_error=False) is not None:
+            message("Warning: switch {} already defined. Skipping...".format(args.switch))
+        else:
+            # create the switch
+            switchid = Switch.insert(clusterid,args.switch)
+            # all empty (default) ports on the switch:
+            for port_number in range(1,number_of_ports+1):
+                portid = Port.insert(clusterid,switchid,int(port_number))
+
+    def action_del(args):
+        message("switch {} del".format(args.switch))
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(clusterid,name=args.switch)
+        # check if non-empty ports exist in this switch
+        ports = Port.switchSubset(switchid)
+        non_empty_ports = [ x for x in ports if x.status != empty ]
+        if len(non_empty_ports) > 0 and not args.force:
+            print("Error: Cannot remove a switch with non empty ports. Use --force to remove this switch")
+            sys.exit(1)
+        for portid in [ x.id for x in ports ]:
+            Port.delete(portid)
+        Switch.delete(switchid)
+
+    def action_desc(args,full=False):
+        message("switch {} desc".format(args.switch))
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(clusterid,name=args.switch)
+        switchname, switchdesc = switch.yaml(full=full)
+        print(yaml.dump({switchname: switchdesc},Dumper=yaml.CSafeDumper,default_flow_style=False,sort_keys=False),end='')
+
+    def action_descfull(args):
+        message("switch {} desc-full".format(args.switch))
+        Switches.action_desc(args,full=True)
+
+    def status_set(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(clusterid,name=args.switch)
+        if args.value is None:
+            print("Error: please provide of value for status")
+            sys.exit(1)
+        Switch.update(switchid,status=args.value)
+
+    def status_unset(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(clusterid,name=args.switch)
+        Switch.update(switchid,status=statusDefault)
+
+    def tags_get(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(clusterid,name=args.switch)
+        tags = switch.yaml(clean=False)[1]['tags']
+        if tags == []: tags = ["Warning: No tag set"]
+        for tag in tags:
+            print(tag)
+
+    def tags_set(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(clusterid,name=args.switch)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        newtag = yaml.load(args.value,Loader=yaml.CLoader)
+        if type(newtag) != list: newtag = [newtag]
+        Switch.update(switchid,tags=newtag)
+
+    def tags_add(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(clusterid,name=args.switch)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        newtag = yaml.load(args.value,Loader=yaml.CLoader)
+        Switch.update(switchid,tags=switch.tags+[newtag])
+
+    def tags_unset(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(clusterid,name=args.switch)
+        Switch.update(switchid,tags=[])
+
+    def tags_del(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(clusterid,name=args.switch)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        Switch.update(switchid,tags=switch.tags.remove(args.value))
+
+class Ports:
+    def scan_actions(args):
+        if args.cluster is None: return
+        if args.switch is None: return
+        if args.port is None: return
+
+        if args.port == 'list': Ports.action_list(args)
+
+        if args.set_empty is True: Ports.action_set_empty(args)
+        if args.from_node is not None: Ports.action_from_node(args)
+        if args.from_switch is not None: Ports.action_from_switch(args)
+        if args.to_uplink is True: Ports.action_to_uplink(args)
+        if args.from_mgmt is not None: Ports.action_from_mgmt(args)
+
+        if args.action == 'desc': Ports.action_desc(args)
+        if args.action == 'desc-full': Ports.action_descfull(args)
+
+        if args.tag == 'get': Ports.tags_get(args)
+        if args.tag == 'set': Ports.tags_set(args)
+        if args.tag == 'add': Ports.tags_add(args)
+        if args.tag == 'del': Ports.tags_del(args)
+        if args.tag == 'unset': Ports.tags_unset(args)
+
+    def action_list(args):
+        message("port list")
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(name=args.switch)
+        for port in Port.switchSubset(switchid):
+            print("%2d %s" % (switch.number, repr(port)))
+
+    def action_desc(args):
+        message("port {} desc".format(args.port))
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(clusterid,name=args.switch)
+        portid, port = Port.select(switchid,port_number=args.port)
+        portname, portdesc = port.yaml()
+        print(yaml.dump({portname: portdesc},Dumper=yaml.CSafeDumper,default_flow_style=False,sort_keys=False),end='')
+
+    def action_descfull(args):
+        message("port {} desc-full".format(args.switch))
+        Switches.action_desc(args)
+
+    def tags_get(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(clusterid,name=args.switch)
+        portid, port = Port.select(switchid,port_number=args.port)
+        tags = port.yaml(clean=False)[1]['tags']
+        if tags == []: tags = ["Warning: No tag set"]
+        for tag in tags:
+            print(tag)
+
+    def tags_set(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(clusterid,name=args.switch)
+        portid, port = Port.select(switchid,port_number=args.port)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        newtag = yaml.load(args.value,Loader=yaml.CLoader)
+        if type(newtag) != list: newtag = [newtag]
+        Port.update(portid,tags=newtag)
+
+    def tags_add(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(clusterid,name=args.switch)
+        portid, port = Port.select(switchid,port_number=args.port)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        newtag = yaml.load(args.value,Loader=yaml.CLoader)
+        Port.update(portid,tags=port.tags+[newtag])
+
+    def tags_unset(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(clusterid,name=args.switch)
+        portid, port = Port.select(switchid,port_number=args.port)
+        Port.update(portid,tags=[])
+
+    def tags_del(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(clusterid,name=args.switch)
+        portid, port = Port.select(switchid,port_number=args.port)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        Port.update(portid,tags=port.tags.remove(args.value))
+
+    def action_set_empty(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(clusterid,name=args.switch)
+        portid, port = Port.select(switchid,port_number=args.port)
+        Port.update(portid,
+                    status=Port.empty,
+                    to_node_id=None,
+                    to_field_id=None,
+                    to_switch_id=None,
+                    to_port_id=None)
+
+    def action_from_node(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(clusterid,name=args.switch)
+        portid, port = Port.select(switchid,port_number=args.port)
+        to_node_name = args.from_node[0]
+        to_field_name = args.from_node[1]
+        tonodeid, tonode = Node.select(clusterid,name=to_node_name)
+        tofieldid, tofield = Field.select(tonodeid,name=to_field_name)
+        Port.update(portid,
+                    status=Port.toNode,
+                    to_node_id=tonodeid,
+                    to_field_id=tofieldid,
+                    to_switch_id=None,
+                    to_port_id=None)
+
+    def action_from_switch(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(clusterid,name=args.switch)
+        portid, port = Port.select(switchid,port_number=args.port)
+        to_switch_name = args.from_switch[0]
+        try:
+            to_port_number = int(args.from_switch[1])
+        except:
+            print("Error: the port number should be an integer (found '{}')".format(args.from_switch[1]))
+        toswitchid, toswitch = Switch.select(clusterid,name=to_switch_name)
+        toportid, toport = Port.select(toswitchid,port_number=to_port_number)
+        Port.update(portid,
+                    status=Port.toSwitch,
+                    to_node_id=None,
+                    to_field_id=None,
+                    to_switch_id=toswitchid,
+                    to_port_id=toportid)
+
+    def action_to_uplink(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(clusterid,name=args.switch)
+        portid, port = Port.select(switchid,port_number=args.port)
+        Port.update(portid,
+                    status=Port.upLink,
+                    to_node_id=None,
+                    to_field_id=None,
+                    to_switch_id=None,
+                    to_port_id=None)
+
+    def action_from_mgmt(args):
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        switchid, switch = Switch.select(clusterid,name=args.switch)
+        portid, port = Port.select(switchid,port_number=args.port)
+        from_switch_name = args.from_mgmt[0]
+        fromswitchid, fromswitch = Switch.select(clusterid,name=from_switch_name)
+        Port.update(portid,
+                    status=Port.upMgmt,
+                    to_node_id=None,
+                    to_field_id=None,
+                    to_switch_id=fromswitchid,
+                    to_port_id=None,
+                    to_mgmt=True)
+
+class Subnets:
+    def scan_actions(args):
+        if args.subnet is None: return
+        if args.ip is not None: return
+
+        if args.subnet == 'list': Subnets.action_list(args)
+
+        if args.value == 'gateway': Subnets.action_gateway(args)
+        if args.value == 'netmask': Subnets.action_netmask(args)
+        if args.value == 'network_address': Subnets.action_network_address(args)
+        if args.value == 'broadcast_address': Subnets.action_broadcast_address(args)
+
+        if args.ip_list == 'free': Subnets.action_list_IPs(args,ip_type=IP.free)
+        if args.ip_list == 'used': Subnets.action_list_IPs(args,ip_type=IP.used)
+        if args.ip_list == 'gateway': Subnets.action_list_IPs(args,ip_type=IP.gateway)
+        if args.ip_list == 'reserved': Subnets.action_list_IPs(args,ip_type=IP.reserved)
+        if args.ip_list == 'status': Subnets.action_list_IPs(args,ip_type='status')
+        if args.ip_list == 'all': Subnets.action_list_IPs(args,ip_type=None)
+
+        if args.action == 'add': Subnets.action_add(args)
+        if args.action == 'del': Subnets.action_del(args)
+        if args.action == 'desc': Subnets.action_desc(args)
+        if args.action == 'desc-full': Subnets.action_descfull(args)
+
+        if args.tag == 'get': Subnets.tags_get(args)
+        if args.tag == 'set': Subnets.tags_set(args)
+        if args.tag == 'add': Subnets.tags_add(args)
+        if args.tag == 'del': Subnets.tags_del(args)
+        if args.tag == 'unset': Subnets.tags_unset(args)
+
+    def action_list(args):
+        message("subnet list")
+        for subnet in Subnet.iter():
+            print(subnet.name)
+
+    def action_add(args):
+        if args.value is None:
+            print("Error: gateway not specify in arguments for subnet {}".format(args.subnet))
+            sys.exit(1)
+        ip_subnet = ipaddress.ip_network(args.subnet) # assert subnet argument
+        if args.value == 'auto':
+            # automatic set of the gateway: the last of the IP range in the subnet
+            gateway = [str(x) for x in ip_subnet.hosts()][-1]
+        else:
+            gateway = args.value
+        ip_gateway = ipaddress.ip_address(gateway) # assert gateway argument
+        if ip_gateway not in ip_subnet:
+            print("Error: the gateway {} does not belong to the subnet {}".format(str(ip_gateway),str(ip_subnet)))
+            sys.exit(1)
+        message("subnet add {} {}".format(args.subnet,gateway))
+        if Subnet.select(name=args.subnet,check_error=False) is not None:
+            message("Warning: subnet {} already defined. Skipping...".format(args.subnet))
+        else:
+            subnetid = Subnet.insert(args.subnet,gateway=gateway)
+            for host in ip_subnet.hosts():
+                ipid = IP.insert(subnetid,str(host))
+            # set the status of the gateway IP
+            ipid, ip = IP.select(subnetid,ip_address=gateway)
+            IP.update(ipid,status=IP.gateway)
+
+    def action_del(args):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        ips = IP.subnetSubset(subnetid)
+        for ip_id in [ x.id for x in ips ]:
+            IP.delete(ip_id)
+        Subnet.delete(subnetid)
+
+    def action_desc(args,full=False):
+        message("subnet {} desc".format(args.subnet))
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        subnetname, subnetdesc = subnet.yaml(full=full)
+        print(yaml.dump({subnetname: subnetdesc},Dumper=yaml.CSafeDumper,default_flow_style=False,sort_keys=False),end='')
+
+    def action_descfull(args):
+        message("subnet {} desc-full".format(args.subnet))
+        Subnets.action_desc(args,full=True)
+
+    def action_gateway(args):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        print(subnet.gateway)
+    def action_netmask(args):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        print(subnet.netmask)
+    def action_network_address(args):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        print(subnet.network)
+    def action_broadcast_address(args):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        print(subnet.broadcast)
+
+    def action_list_IPs(args,ip_type):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        ips = IP.subnetSubset(subnetid)
+        for ip in ips:
+            if ip_type is None or ip.status == ip_type: print(ip.address)
+            if ip_type == 'status': print(ip.address,repr(ip))
+
+    def tags_get(args):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        tags = subnet.yaml(clean=False)[1]['tags']
+        if tags == []: tags = ["Warning: No tag set"]
+        for tag in tags:
+            print(tag)
+
+    def tags_set(args):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        newtag = yaml.load(args.value,Loader=yaml.CLoader)
+        if type(newtag) != list: newtag = [newtag]
+        Subnet.update(subnetid,tags=newtag)
+
+    def tags_add(args):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        newtag = yaml.load(args.value,Loader=yaml.CLoader)
+        Subnet.update(subnetid,tags=subnet.tags+[newtag])
+
+    def tags_unset(args):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        Subnet.update(subnetid,tags=[])
+
+    def tags_del(args):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        Subnet.update(subnetid,tags=subnet.tags.remove(args.value))
+
+class IPs:
+    def scan_actions(args):
+        if args.subnet is None: return
+        if args.ip is None: return
+
+        if args.ip == 'list': IPs.action_list(args)
+
+        if args.action == 'desc': IPs.action_desc(args)
+        if args.action == 'desc-full': IPs.action_descfull(args)
+
+        if args.status == 'get': IPs.status_get(args)
+        if args.status == 'set': IPs.status_set(args)
+        if args.status == 'unset': IPs.status_unset(args)
+
+        if args.tag == 'get': IPs.tags_get(args)
+        if args.tag == 'set': IPs.tags_set(args)
+        if args.tag == 'add': IPs.tags_add(args)
+        if args.tag == 'del': IPs.tags_del(args)
+        if args.tag == 'unset': IPs.tags_unset(args)
+
+    def action_list(args):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        ip_subnet = ipaddress.ip_network(subnet.name)
+        for ip in ip_subnet.hosts():
+            print(ip)
+
+    def action_desc(args):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        ip_id, ip = IP.select(subnetid,ip_address=args.ip)
+        ipname, ipdesc = ip.yaml()
+        print(yaml.dump({ipname: ipdesc},Dumper=yaml.CSafeDumper,default_flow_style=False,sort_keys=False),end='')
+
+    def action_descfull(args):
+        IPs.action_desc(args)
+
+    def status_get(args):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        ip_id, ip = IP.select(subnetid,ip_address=args.ip)
+        print(repr(ip))
+
+    def status_set(args):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        ip_id, ip = IP.select(subnetid,ip_address=args.ip)
+        if args.value not in ['free', 'used', 'gateway', 'reserved']:
+            print("Error: IP status must be one of 'free', 'used', 'reserved', or 'gateway'")
+            sys.exit(1)
+        if args.value == 'free': IP.update(ip_id,status=IP.free)
+        if args.value == 'used': IP.update(ip_id,status=IP.used)
+        if args.value == 'reserved': IP.update(ip_id,status=IP.reserved)
+        if args.value == 'gateway':
+            IP.update(ip_id,status=IP.gateway)
+            Subnet.update(subnetid,gateway=ip.address)
+
+    def status_unset(args):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        ip_id, ip = IP.select(subnetid,ip_address=args.ip)
+        IP.update(ip_id,status=IP.free)
+
+    def tags_get(args):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        ip_id, ip = IP.select(subnetid,ip_address=args.ip)
+        tags = ip.yaml(clean=False)[1]['tags']
+        if tags == []: tags = ["Warning: No tag set"]
+        for tag in tags:
+            print(tag)
+
+    def tags_set(args):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        ip_id, ip = IP.select(subnetid,ip_address=args.ip)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        newtag = yaml.load(args.value,Loader=yaml.CLoader)
+        if type(newtag) != list: newtag = [newtag]
+        IP.update(ip_id,tags=newtag)
+
+    def tags_add(args):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        ip_id, ip = IP.select(subnetid,ip_address=args.ip)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        newtag = yaml.load(args.value,Loader=yaml.CLoader)
+        IP.update(ip_id,tags=ip.tags+[newtag])
+
+    def tags_unset(args):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        ip_id, ip = IP.select(subnetid,ip_address=args.ip)
+        IP.update(ip_id,tags=[])
+
+    def tags_del(args):
+        subnetid, subnet = Subnet.select(name=args.subnet)
+        ip_id, ip = IP.select(subnetid,ip_address=args.ip)
+        if args.value is None:
+            print("Error: please provide of value for tags")
+            sys.exit(1)
+        IP.update(ip_id,tags=ip.tags.remove(args.value))
+
+
+class Fields:
+    def scan_actions(args):
+        """fields are applied to nodes in a cluster"""
+        if args.field is None: return
+        if args.switch is not None: return
+        if args.cluster is None:
+            print("Error: no cluster specified")
+            sys.exit(1)
+        if args.node is None:
+            print("Error: no node specified")
+            sys.exit(1)
+        if args.field[0] not in ['get','set','unset']:
+            print("Error: first --field argument must be one of 'get', 'set', or 'unset'")
+            sys.exit(1)
+        if args.field[0] == 'get': Fields.action_get(args)
+        if args.field[0] == 'set': Fields.action_set(args)
+        if args.field[0] == 'unset': Fields.action_unset(args)
+
+    def action_get(args):
+        fieldname=args.field[1]
+        message("field {} get".format(fieldname))
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        nodeid, node = Node.select(clusterid,name=args.node)
+        fieldid, field = Field.select(nodeid,name=fieldname)
+        print(field.value)
+
+    def action_set(args):
+        fieldname=args.field[1]
+        if args.value is None:
+            print("Error: missing value for '--field set {}'".format(fieldname))
+            sys.exit(1)
+        message("field {} set".format(fieldname))
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        nodeid, node = Node.select(clusterid,name=args.node)
+        if Field.select(nodeid,name=fieldname,check_error=False) is None:
+            # new field
+            fieldid = Field.insert(clusterid,nodeid,name=fieldname,value=args.value)
+        else:
+            fieldid, field = Field.select(nodeid,name=fieldname)
+            Field.update(fieldid,value=args.value)
+
+    def action_unset(args):
+        fieldname=args.field[1]
+        message("field {} unset".format(fieldname))
+        clusterid, cluster = Cluster.select(name=args.cluster)
+        nodeid, node = Node.select(clusterid,name=args.node)
+        fieldid, field = Field.select(nodeid,name=fieldname)
+        Field.delete(fieldid)
+
+class Users:
+    pass
+
+class Groups:
+    pass
+
+class Git:
+    def scan_actions(args):
+        if args.git is None: return
+        if args.git == 'init':   Git.action_init(args)
+        if args.git == 'add':    Git.action_add(args)
+        if args.git == 'diff':   Git.action_diff(args)
+        if args.git == 'wdiff':  Git.action_wdiff(args)
+        if args.git == 'commit': Git.action_commit(args)
+        if args.git == 'pull':   Git.action_pull(args)
+        if args.git == 'push':   Git.action_push(args)
+        if args.git == 'status':   Git.action_status(args)
+        if args.git == 'restore':   Git.action_restore(args)
+        if args.git == 'restore-staged':   Git.action_restore_staged(args)
+
+    def action_init(args):
+        if args.git != 'init': return
+        # create empty db
+        message('create empty db')
+        db = DB(args.db)
+        db.init()
+        db.save()
+
+    def action_add(args):
+        db.save_export()
+        message("cd {}".format(os.path.dirname(db.fn)))
+        os.chdir(os.path.dirname(db.fn))
+        mycommand="git add {} {}".format(db.fn,db.export_fn)
+        message(mycommand)
+        subprocess.call(mycommand.split())
+
+    def action_diff(args):
+        db.save_export()
+        message("cd {}".format(os.path.dirname(db.fn)))
+        os.chdir(os.path.dirname(db.fn))
+        mycommand="git diff {}".format(db.export_fn)
+        message(mycommand)
+        subprocess.call(mycommand.split())
+
+    def action_wdiff(args):
+        db.save_export()
+        message("cd {}".format(os.path.dirname(db.fn)))
+        os.chdir(os.path.dirname(db.fn))
+        mycommand="git diff --word-diff {}".format(db.export_fn)
+        message(mycommand)
+        subprocess.call(mycommand.split())
+
+    def action_commit(args):
+        message("cd {}".format(os.path.dirname(db.fn)))
+        os.chdir(os.path.dirname(db.fn))
+        if args.value is None:
+            mycommand=["git", "commit"]
+        else:
+            mycommand=["git", "commit", '-m', args.value]
+        message(" ".join(mycommand))
+        subprocess.call(mycommand)
+
+    def action_pull(args):
+        message("cd {}".format(os.path.dirname(db.fn)))
+        os.chdir(os.path.dirname(db.fn))
+        mycommand="git pull"
+        message(mycommand)
+        subprocess.call(mycommand.split())
+        db.load() # reload the database after pulling
+
+    def action_push(args):
+        message("cd {}".format(os.path.dirname(db.fn)))
+        os.chdir(os.path.dirname(db.fn))
+        mycommand="git push"
+        message(mycommand)
+        subprocess.call(mycommand.split())
+
+    def action_status(args):
+        message("cd {}".format(os.path.dirname(db.fn)))
+        os.chdir(os.path.dirname(db.fn))
+        mycommand="git status -u {} {}".format(db.fn,db.export_fn)
+        message(mycommand)
+        subprocess.call(mycommand.split())
+
+    def action_restore(args):
+        message("cd {}".format(os.path.dirname(db.fn)))
+        os.chdir(os.path.dirname(db.fn))
+        mycommand="git restore {} {}".format(db.fn,db.export_fn)
+        message(mycommand)
+        subprocess.call(mycommand,shell=True)
+        # reload database to the original content
+        db.load()
+
+    def action_restore_staged(args):
+        message("cd {}".format(os.path.dirname(db.fn)))
+        os.chdir(os.path.dirname(db.fn))
+        mycommand="git restore --staged {} {}".format(db.fn,db.export_fn)
+        message(mycommand)
+        subprocess.call(mycommand,shell=True)
+        # reload database to the original content
+        db.load()
+
+
+class DB:
+    FileName='archdb.yml'
+
+    def __init__(self,fn):
+        self.fn = fn
+        self.export_fn = fn.replace('.yml','_export.yml')
+
+    def defaultLocation():
+        """return a default database file location based on the location of riaas-db"""
+        return os.path.join(sys.path[0],DB.FileName)
+    def load(self):
+        with open(self.fn) as fp:
+            self.yaml = yaml.load(fp,Loader=yaml.CSafeLoader)
+    def save(self):
+        with open(self.fn,'w') as fp:
+            yaml.dump(self.yaml,fp,default_flow_style=False,sort_keys=False,Dumper=yaml.CSafeDumper)
+    def save_export(self):
+        whole = DB.export_to_yaml()
+        with open(self.export_fn,'w') as fp:
+            yaml.dump(whole,fp,default_flow_style=False,sort_keys=False,Dumper=yaml.CSafeDumper)
+    def init(self):
+        self.yaml = {
+            'clusters':    { 'index': 0, 'list': []},
+            'partitions':  { 'index': 0, 'list': []},
+            'nodes':       { 'index': 0, 'list': []},
+            'switches':    { 'index': 0, 'list': []},
+            'ports':       { 'index': 0, 'list': []},
+            'subnets':     { 'index': 0, 'list': []},
+            'ips':         { 'index': 0, 'list': []},
+            'fields':      { 'index': 0, 'list': []},
+            'users':       { 'index': 0, 'list': []},
+            'groups':      { 'index': 0, 'list': []},
+        }
+        self.save()
+        sys.exit(0)
+
+    def export_to_yaml():
+        whole = {
+            'clusters': {},
+            'subnets': {},
+            'users': [],
+            'groups': [],
+        }
+        for cluster in Cluster.iter():
+            clustername, clusterdesc = cluster.yaml(full=True,clean=False)
+            whole['clusters'][clustername] = clusterdesc
+        for subnet in Subnet.iter():
+            subnetname, subnetdesc = subnet.yaml(full=True,clean=False)
+            whole['subnets'][subnetname] = subnetdesc
+        return whole
+
+
+class Cluster:
+    def __init__(self,x):
+        self.name = x['name']
+        self.id = x['id']
+        self.status = x['status']
+        self.tags = x['tags']
+
+    def yaml(self,full=False,clean=True):
+        cluster = {
+           #'name': self.name,
+            'status': self.status,
+            'tags': self.tags,
+        }
+        if clean:
+            if cluster['status'] == statusDefault: del cluster['status']
+            if cluster['tags'] == []: del cluster['tags']
+        if full:
+            cluster['partitions'] = {}
+            for partition in Partition.clusterSubset(self.id):
+                part,desc = partition.yaml(full=full,clean=clean)
+                cluster['partitions'][part] = desc
+            cluster['switches'] = {}
+            for switch in Switch.clusterSubset(self.id):
+                switchname,desc = switch.yaml(full=full,clean=clean)
+                cluster['switches'][switchname] = desc
+        return self.name, cluster
+    def insert(name):
+        new_id = db.yaml['clusters']['index'] + 1
+        cluster = {
+          'name': name,
+          'id': new_id,
+          'tags': [],
+          'status': statusDefault,
+        }
+        # commit changes
+        db.yaml['clusters']['index'] += 1
+        db.yaml['clusters']['list'].append(cluster)
+        return new_id
+
+    def select(name=None,id=None,check_error=True):
+        for x in db.yaml['clusters']['list']:
+            if x['name'] == name: return x['id'], Cluster(x)
+            if x['id'] == id: return x['id'], Cluster(x)
+        if check_error:
+            print("Error: can't find cluster with name '{}' or id '{}'".format(name,id))
+            sys.exit(1)
+        return None
+
+    def update(cluster_id,status=None,tags=None):
+        for x in db.yaml['clusters']['list']:
+            if x['id'] == cluster_id:
+                if status is not None: x['status'] = status
+                if tags is not None: x['tags'] = tags
+
+    def delete(cluster_id):
+        for x in db.yaml['clusters']['list']:
+            if x['id'] == cluster_id: db.yaml['clusters']['list'].remove(x)
+
+    def iter():
+        for x in db.yaml['clusters']['list']:
+            yield Cluster(x)
+
+class Partition:
+    def __init__(self,x):
+        """create a Partition instance from a database instance"""
+        self.name = x['name']
+        self.id = x['id']
+        self.cluster_id = x['cluster_id']
+        self.tags = x['tags']
+
+    def yaml(self,full=False,clean=True):
+        part = {
+           #'name': self.name,
+            'tags': self.tags,
+        }
+        if clean:
+            if part['tags'] == []: del part['tags']
+        if full:
+            part['nodes'] = {}
+            for node in Node.partitionSubset(self.id):
+                nodename, nodedesc = node.yaml(clean=clean)
+                part['nodes'][nodename] = nodedesc
+        return self.name, part
+
+    def insert(cluster_id,name):
+        Cluster.select(id=cluster_id) # assert existing cluster
+        new_id = db.yaml['partitions']['index'] + 1
+        partition = {
+          'name': name,
+          'id': new_id,
+          'cluster_id': cluster_id,
+          'tags': [],
+        }
+        # commit changes
+        db.yaml['partitions']['index'] += 1
+        db.yaml['partitions']['list'].append(partition)
+        return new_id
+
+    def select(cluster_id,name=None,id=None,check_error=True):
+        for x in db.yaml['partitions']['list']:
+            if x['cluster_id'] == cluster_id:
+                if x['name'] == name: return x['id'], Partition(x)
+                if x['id'] == id: return x['id'], Partition(x)
+        if check_error:
+            print("Error: can't find partition with name '{}' or id '{}'".format(name,id))
+            sys.exit(1)
+        return None
+
+    def delete(partition_id):
+        for x in db.yaml['partitions']['list']:
+            if x['id'] == partition_id: db.yaml['partitions']['list'].remove(x)
+
+    def update(partition_id,tags=None):
+        for x in db.yaml['partitions']['list']:
+            if x['id'] == partition_id:
+                if tags is not None: x['tags'] = tags
+
+    def clusterSubset(cluster_id):
+        partitions = []
+        for x in db.yaml['partitions']['list']:
+            if x['cluster_id'] == cluster_id:
+                partitions.append(Partition(x))
+        return partitions
+
+class Node:
+    def __init__(self,x):
+        """create a Node instance from a database instance"""
+        self.name = x['name']
+        self.id = x['id']
+        self.cluster_id = x['cluster_id']
+        self.partition_id = x['partition_id']
+        self.tags = x['tags']
+        self.status = x['status']
+
+    def yaml(self,full=True,clean=True):
+        desc = {#'name': self.name,
+                'status': self.status,
+                'tags': self.tags,
+               }
+        if full:
+            desc['fields'] = {}
+            for field in Field.nodeSubset(self.id):
+                desc['fields'][field.name] = field.value
+        if clean:
+            if desc['status'] == statusDefault: del desc['status']
+            if desc['tags'] == []: del desc['tags']
+            if desc['fields'] == {}: del desc['fields']
+        return self.name, desc
+
+    def insert(cluster_id,partition_id,name):
+        Cluster.select(id=cluster_id)                # assert existing cluster
+        Partition.select(cluster_id,id=partition_id) # assert existing partition
+        new_id = db.yaml['nodes']['index'] + 1
+        node = {
+          'name': name,
+          'id': new_id,
+          'cluster_id': cluster_id,
+          'partition_id': partition_id,
+          'status': statusDefault,
+          'tags': [],
+        }
+        # commit changes
+        db.yaml['nodes']['index'] += 1
+        db.yaml['nodes']['list'].append(node)
+        return new_id
+
+    def delete(node_id):
+        for x in db.yaml['nodes']['list']:
+            if x['id'] == node_id: db.yaml['nodes']['list'].remove(x)
+
+    def update(node_id,partition_id=None,status=None,tags=None):
+        for x in db.yaml['nodes']['list']:
+            if x['id'] == node_id:
+                if partition_id is not None: x['partition_id'] = partition_id
+                if status is not None: x['status'] = status
+                if tags is not None: x['tags'] = tags
+
+    def select(cluster_id,name=None,id=None,check_error=True):
+        for x in db.yaml['nodes']['list']:
+            if x['cluster_id'] == cluster_id:
+                if x['name'] == name: return x['id'], Node(x)
+                if x['id'] == id: return x['id'], Node(x)
+        if check_error:
+            print("Error: can't find node with name '{}' or id '{}'".format(name,id))
+            sys.exit(1)
+        return None
+
+    def clusterSubset(cluster_id):
+        """return the list of nodes from a given cluster"""
+        nodes = []
+        for x in db.yaml['nodes']['list']:
+            if x['cluster_id'] == cluster_id:
+                nodes.append(Node(x))
+        return nodes
+
+    def partitionSubset(partition_id):
+        """return the list of nodes from a given cluster"""
+        nodes = []
+        for x in db.yaml['nodes']['list']:
+            if x['partition_id'] == partition_id:
+                nodes.append(Node(x))
+        return nodes
+
+class Field:
+    def __init__(self,x):
+        self.name = x['name']
+        self.value = x['value']
+        self.id = x['id']
+        self.node_id = x['node_id']
+    def yaml(self):
+        return {self.name: self.value,
+               }
+
+    def insert(cluster_id,node_id,name,value):
+        Node.select(cluster_id,id=node_id) # assert existing node
+        new_id = db.yaml['fields']['index'] + 1
+        field = {
+            'name': name,
+            'value': value,
+            'id': new_id,
+            'node_id': node_id,
+        }
+        # commit changes
+        db.yaml['fields']['index'] += 1
+        db.yaml['fields']['list'].append(field)
+        return new_id
+
+    def delete(field_id):
+        for x in db.yaml['fields']['list']:
+            if x['id'] == field_id: db.yaml['fields']['list'].remove(x)
+
+    def update(field_id,node_id=None,value=None):
+        for x in db.yaml['fields']['list']:
+            if x['id'] == field_id:
+                if node_id is not None: x['node_id'] = node_id
+                if value is not None: x['value'] = value
+
+    def select(node_id,name=None,id=None,check_error=True):
+        for x in db.yaml['fields']['list']:
+            if x['node_id'] == node_id:
+                if x['name'] == name: return x['id'], Field(x)
+                if x['id'] == id: return x['id'], Field(x)
+        if check_error:
+            print("Error: can't find field with name '{}' or id '{}'".format(name,id))
+            sys.exit(1)
+        return None
+
+    def nodeSubset(node_id):
+        """return the list of fields from a given node"""
+        fields = []
+        for x in db.yaml['fields']['list']:
+            if x['node_id'] == node_id:
+                fields.append(Field(x))
+        return fields
+
+class Switch:
+    def __init__(self,x):
+        """create a Switch instance from a database instance"""
+        self.name = x['name']
+        self.id = x['id']
+        self.cluster_id = x['cluster_id']
+        self.tags = x['tags']
+
+    def yaml(self,full=False,clean=True):
+        switch = {
+           #'name': self.name,
+            'number_of_ports': len(Port.switchSubset(self.id)),
+            'tags': self.tags,
+        }
+        if clean:
+            if switch['tags'] == []: del switch['tags']
+        if full:
+            switch['ports'] = {}
+            for port in Port.switchSubset(self.id):
+                portname, portdesc = port.yaml(clean=clean)
+                switch['ports'][portname] = portdesc
+        return self.name, switch
+
+    def insert(cluster_id,name):
+        Cluster.select(id=cluster_id) # assert existing cluster
+        new_id = db.yaml['switches']['index'] + 1
+        switch = {
+          'name': name,
+          'id': new_id,
+          'cluster_id': cluster_id,
+          'tags': [],
+        }
+        # commit changes
+        db.yaml['switches']['index'] += 1
+        db.yaml['switches']['list'].append(switch)
+        return new_id
+
+    def select(cluster_id,name=None,id=None,check_error=True):
+        for x in db.yaml['switches']['list']:
+            if x['cluster_id'] == cluster_id:
+                if x['name'] == name: return x['id'], Switch(x)
+                if x['id'] == id: return x['id'], Switch(x)
+        if check_error:
+            print("Error: can't find switch with name '{}' or id '{}'".format(name,id))
+            sys.exit(1)
+        return None
+
+    def delete(switch_id):
+        for x in db.yaml['switches']['list']:
+            if x['id'] == switch_id: db.yaml['switches']['list'].remove(x)
+
+    def update(switch_id,tags=None):
+        for x in db.yaml['switches']['list']:
+            if x['id'] == switch_id:
+                if tags is not None: x['tags'] = tags
+
+    def clusterSubset(cluster_id):
+        switches = []
+        for x in db.yaml['switches']['list']:
+            if x['cluster_id'] == cluster_id:
+                switches.append(Switch(x))
+        return switches
+
+
+class Port:
+    # port status:
+    empty=0
+    toNode=1
+    toSwitch=2
+    upLink=3
+    upMgmt=4
+
+    def __init__(self,x):
+        """create a Port instance from a database instance"""
+        self.id = x['id']
+        self.number = x['number']
+        self.status = x['status']
+        self.cluster_id = x['cluster_id']
+        self.switch_id = x['switch_id']
+        self.to_node_id = x['to_node_id']
+        self.to_field_id = x['to_field_id']
+        self.to_switch_id = x['to_switch_id']
+        self.to_port_id = x['to_port_id']
+        if 'to_mgmt' in x: 
+            self.to_mgmt = x['to_mgmt']
+        else:
+            self.to_mgmt = None
+        self.tags = x['tags']
+
+    def __repr__(self):
+        return self.__status()
+
+    def __status(self):
+        if self.status == Port.empty:
+            return 'empty'
+        if self.status == Port.toNode:
+            tonodeid, tonode = Node.select(self.cluster_id,id=self.to_node_id)
+            tofieldid, tofield = Field.select(self.to_node_id,id=self.to_field_id)
+            return 'to node {} field {}'.format(tonode.name,tofield.name)
+        if self.status == Port.toSwitch:
+            toswitchid, toswitch = Switch.select(self.cluster_id,id=self.to_switch_id)
+            toportid, toport = Port.select(toswitchid,id=self.to_port_id)
+            return 'to switch {} port {}'.format(toswitch.name,toport.number)
+        if self.status == Port.upLink:
+            return 'to uplink'
+        if self.status == Port.upMgmt:
+            toswitchid, toswitch = Switch.select(self.cluster_id,id=self.to_switch_id)
+            return 'to switch management port {}'.format(toswitch.name)
+        print("Error: cannot be here (__status). self.status = {} ".format(self.status))
+        sys.exit(1)
+
+    def yaml(self,clean=True):
+       #portname = 'port {:2d}'.format(self.number)
+        portname = self.number
+        port = {
+           #'port {:2d}'.format(self.number): self.__status(),
+            'status': self.__status(),
+            'tags': self.tags,
+        }
+        if clean:
+            if port['tags'] == []: del port['tags']
+        return portname, port
+
+    def insert(cluster_id,switch_id,number,status=empty,
+                   to_node_id=None,to_field_id=None,
+                   to_switch_id=None,to_port_id=None,to_mgmt=None):
+        Cluster.select(id=cluster_id) # assert existing cluster
+        Switch.select(cluster_id,id=switch_id) # assert existing cluster
+        new_id = db.yaml['ports']['index'] + 1
+        port = {
+          'id': new_id,
+          'number': number,
+          'status': status, # Port.empty,toNode,toSwitch, or upLink
+          'cluster_id': cluster_id,
+          'switch_id': switch_id,
+          'to_node_id': to_node_id,
+          'to_field_id': to_field_id,
+          'to_switch_id': to_switch_id,
+          'to_port_id': to_port_id,
+          'to_mgmt': to_mgmt,
+          'tags': [],
+        }
+        # commit changes
+        db.yaml['ports']['index'] += 1
+        db.yaml['ports']['list'].append(port)
+        return new_id
+
+    def select(switch_id,port_number=None,id=None,check_error=True):
+        try:
+            if port_number is not None: port_number = int(port_number)
+        except:
+            print("Error: the port number should be an integer (found '{}')".format(port_number))
+            sys.exit(1)
+        for x in db.yaml['ports']['list']:
+            if x['switch_id'] == switch_id:
+                if x['number'] == port_number: return x['id'], Port(x)
+                if x['id'] == id: return x['id'], Port(x)
+        if check_error:
+            print("Error: can't find port with number '{}' or id '{}'".format(port_number,id))
+            sys.exit(1)
+        return None
+
+    def delete(port_id):
+        for x in db.yaml['ports']['list']:
+            if x['id'] == port_id: db.yaml['ports']['list'].remove(x)
+
+    def update(port_id,tags=None,status=None,
+                   to_node_id=None,
+                   to_field_id=None,
+                   to_switch_id=None,
+                   to_port_id=None,
+                   to_mgmt=None):
+        for x in db.yaml['ports']['list']:
+            if x['id'] == port_id:
+                if tags is not None: x['tags'] = tags
+                if status is not None:
+                    x['status'] = status
+                    x['to_node_id'] = to_node_id
+                    x['to_field_id'] = to_field_id
+                    x['to_switch_id'] = to_switch_id
+                    x['to_port_id'] = to_port_id
+                    x['to_mgmt'] = to_mgmt
+
+    def switchSubset(switch_id):
+        ports = []
+        for x in db.yaml['ports']['list']:
+            if x['switch_id'] == switch_id:
+                ports.append(Port(x))
+        return ports
+
+
+class Subnet:
+    def __init__(self,x):
+        """create a Subnet instance from a database instance"""
+        self.name = x['name']
+        self.gateway = x['gateway']
+        self.id = x['id']
+        self.tags = x['tags']
+
+    @property
+    def netmask(self):
+        return str(ipaddress.ip_network(self.name).netmask)
+    @property
+    def broadcast(self):
+        return str(ipaddress.ip_network(self.name).broadcast_address)
+    @property
+    def network(self):
+        return str(ipaddress.ip_network(self.name).network_address)
+   #@property
+   #def gateway(self):
+   #    return [ x.address for x in IP.subnetSubset(self.id) if x.status == IP.gateway],
+
+    def yaml(self,full=False,clean=True):
+        subnet = {
+           #'name': self.name,
+            'gateway': self.gateway,
+            'netmask': str(ipaddress.ip_network(self.name).netmask),
+            'broadcast': str(ipaddress.ip_network(self.name).broadcast_address),
+            'network': str(ipaddress.ip_network(self.name).network_address),
+           #'gateway': [ x.address for x in IP.subnetSubset(self.id) if x.status == IP.gateway],
+            'tags': self.tags,
+        }
+        if clean:
+            if subnet['tags'] == []: del subnet['tags']
+        if full:
+            subnet['ips'] = {}
+            for ip in IP.subnetSubset(self.id):
+                ipname, ipdesc = ip.yaml(clean=clean)
+                subnet['ips'][ipname] = ipdesc
+        return self.name, subnet
+
+    def insert(name,gateway):
+        ip_subnet = ipaddress.ip_network(name)        # assert a correct subnet
+        ip_gateway = ipaddress.ip_address(gateway)       # assert a correct gateway
+        new_id = db.yaml['subnets']['index'] + 1
+        subnet = {
+          'name': name,
+          'gateway': gateway,
+          'id': new_id,
+          'tags': [],
+        }
+        # commit changes
+        db.yaml['subnets']['index'] += 1
+        db.yaml['subnets']['list'].append(subnet)
+        return new_id
+
+    def select(name=None,id=None,check_error=True):
+        for x in db.yaml['subnets']['list']:
+            if x['name'] == name: return x['id'], Subnet(x)
+            if x['id'] == id: return x['id'], Subnet(x)
+        if check_error:
+            print("Error: can't find subnet with name '{}' or id '{}'".format(name,id))
+            sys.exit(1)
+        return None
+
+    def delete(subnet_id):
+        for x in db.yaml['subnets']['list']:
+            if x['id'] == subnet_id: db.yaml['subnets']['list'].remove(x)
+
+    def update(subnet_id,tags=None,gateway=None):
+        for x in db.yaml['subnets']['list']:
+            if x['id'] == subnet_id:
+                if tags is not None: x['tags'] = tags
+                if gateway is not None: x['gateway'] = gateway
+
+    def iter():
+        for x in db.yaml['subnets']['list']:
+            yield Subnet(x)
+
+class IP:
+    # IP status:
+    free=0
+    used=1
+    gateway=2
+    reserved=3
+
+    def __init__(self,x):
+        self.id = x['id']
+        self.address = x['address']
+        self.status = x['status']
+        self.subnet_id = x['subnet_id']
+        self.tags = x['tags']
+
+    def __repr__(self):
+        return self.__status()
+
+    def __status(self):
+        if self.status == IP.free: return 'free'
+        if self.status == IP.used: return 'used'
+        if self.status == IP.gateway: return 'gateway'
+        if self.status == IP.reserved: return 'reserved'
+        print("Error: cannot be here (__status). self.status = {} ".format(self.status))
+        sys.exit(1)
+
+    def yaml(self,clean=True):
+        ipname =  '{}'.format(self.address)
+        ip = {
+           #'ip': '{}'.format(self.address),
+            'status': self.__status(),
+            'tags': self.tags,
+        }
+        if clean:
+            if ip['tags'] == []: del ip['tags']
+        return ipname, ip
+
+    def insert(subnet_id,ip_address,status=free):
+        Subnet.select(id=subnet_id) # assert existing cluster
+        new_id = db.yaml['ips']['index'] + 1
+        ip = {
+          'id': new_id,
+          'address': ip_address,
+          'subnet_id': subnet_id,
+          'status': status, # IP.free,used,gateway,reserved
+          'tags': [],
+        }
+        # commit changes
+        db.yaml['ips']['index'] += 1
+        db.yaml['ips']['list'].append(ip)
+        return new_id
+
+    def select(subnet_id,ip_address=None,id=None,check_error=True):
+        for x in db.yaml['ips']['list']:
+            if x['subnet_id'] == subnet_id:
+                if x['address'] == ip_address: return x['id'], IP(x)
+                if x['id'] == id: return x['id'], IP(x)
+        if check_error:
+            print("Error: can't find ip with address '{}' or id '{}'".format(ip_address,id))
+            sys.exit(1)
+        return None
+
+    def delete(ip_id):
+        for x in db.yaml['ips']['list']:
+            if x['id'] == ip_id: db.yaml['ips']['list'].remove(x)
+
+    def update(ip_id,tags=None,status=None):
+        for x in db.yaml['ips']['list']:
+            if x['id'] == ip_id:
+                if tags is not None: x['tags'] = tags
+                if status is not None: x['status'] = status
+
+    def subnetSubset(subnet_id):
+        ips = []
+        for x in db.yaml['ips']['list']:
+            if x['subnet_id'] == subnet_id:
+                ips.append(IP(x))
+        return ips
+
+class User:
+    pass
+
+class Group:
+    pass
+
+class Misc:
+    def scan_actions(args):
+        if args.export is not None: Misc.action_export_yaml(args)
+        if args.imp is not None: Misc.action_import_yaml(args)
+
+    def action_export_yaml(args):
+        print(yaml.dump(DB.export_to_yaml(),Dumper=yaml.CSafeDumper,default_flow_style=False,sort_keys=False),end='')
+
+    def action_import_yaml(args):
+        class Fake: pass
+        fake_args = Fake()
+        with open(args.imp) as f:
+            content = yaml.load(f,Loader=yaml.FullLoader)
+            if 'clusters' in content:
+                for cname, cluster in content['clusters'].items():
+                    fake_args.cluster = cname
+                    Clusters.action_add(fake_args)
+                    if 'tags' in cluster:
+                        fake_args.value = repr(cluster['tags'])
+                        Clusters.tags_set(fake_args)
+                    if 'status' in cluster:
+                        fake_args.value = cluster['status']
+                        Clusters.status_set(fake_args)
+
+                    if 'partitions' in cluster:
+                        for pname, partition in cluster['partitions'].items():
+                            fake_args.partition = pname
+                            Partitions.action_add(fake_args)
+                            if 'tags' in partition:
+                                fake_args.value = repr(partition['tags'])
+                                Partitions.tags_set(fake_args)
+
+                            for nname, node in partition['nodes'].items():
+                                fake_args.node = nname
+                                Nodes.action_add(fake_args)
+                                if 'tags' in node:
+                                    fake_args.value = repr(node['tags'])
+                                    Nodes.tags_set(fake_args)
+                                if 'status' in node:
+                                    fake_args.value = node['status']
+                                    Nodes.status_set(fake_args)
+
+                                for fname, fvalue in node['fields'].items():
+                                    fake_args.field = ['set',fname]
+                                    fake_args.value = fvalue
+                                    Fields.action_set(fake_args)
+                    if 'switches' in cluster:
+                        for sname, switch in cluster['switches'].items():
+                            fake_args.switch = sname
+                            if 'number_of_ports' not in switch:
+                                raise ValueError("No number of ports specified in the YAML import description")
+                            fake_args.value = int(switch['number_of_ports'])
+                            Switches.action_add(fake_args)
+                            if 'tags' in switch:
+                                fake_args.value = repr(switch['tags'])
+                                Switches.tags_set(fake_args)
+
+            if 'subnets' in content:
+                for sname, subnet in content['subnets'].items():
+                    fake_args.subnet = sname
+                    if 'gateway' in subnet:
+                        # gateway assigned while imported
+                        fake_args.value = subnet['gateway']
+                    else:
+                        # get the current subnet gateway
+                        tmpsubnetid, tmpsubnet = Subnet.select(name=fake_args.subnet)
+                        fake_args.value = tmpsubnet.gateway
+                    Subnets.action_add(fake_args) # this action needs a subnet name + a gateway
+                    if 'tags' in subnet:
+                        fake_args.value = repr(subnet['tags'])
+                        Subnets.tags_set(fake_args)
+
+                    for ipname, ip in subnet['ips'].items():
+                        fake_args.ip = ipname
+                        if 'status' in ip:
+                            fake_args.value = ip['status']
+                            IPs.status_set(fake_args)
+                        if 'tags' in ip:
+                            fake_args.value = repr(ip['tags'])
+                            IPs.tags_set(fake_args)
+def main():
+    global args
+    global db
+    # parse the command line
+    args=myparsing()
+    message("parser args: {}".format(repr(args)))
+    # (empty) Database
+    db = DB(args.db) # db is considered a global variable (=not used as argument in classes and functions)
+
+
+    # init db if requested
+    Git.action_init(args)
+
+    # load the database
+    message('load the database {} (default: {})'.format(db.fn,DB.defaultLocation()))
+    try:
+        db.load()
+    except FileNotFoundError:
+        print("Database {} cannot be found".format(args.db))
+        print("Please run with the option '--git init' first. Exiting")
+        sys.exit(1)
+
+    # run actions
+    # Parse web server first because it effectively blocks all other tasks
+    WebServer.scan_actions(args)
+    Git.scan_actions(args)
+    Clusters.scan_actions(args)
+    Partitions.scan_actions(args)
+    Nodes.scan_actions(args)
+    Fields.scan_actions(args)
+    Switches.scan_actions(args)
+    Ports.scan_actions(args)
+    Subnets.scan_actions(args)
+    IPs.scan_actions(args)
+    Misc.scan_actions(args)
+
+    db.save()
+
+class WebServer:
+    def scan_actions(args):
+        if args is None:
+            return
+        if args.webserver is False:
+            return
+         
+        WebServer.listen_and_servce(args.webserver_listen_address, args.webserver_listen_port)
+    
+    def listen_and_servce(listen_addr: str, listen_port: int):
+        server = ThreadingHTTPServer((listen_addr, listen_port), InventoryHTTPHander)
+        server.serve_forever()
+
+class InventoryHTTPHander(BaseHTTPRequestHandler):
+    def do_GET(self):
+        path_regex_match = re.search("/clusters/(.*)", self.path)
+        if path_regex_match:
+           cluster_name = path_regex_match.group(1)
+           
+           nodes_in_cluster = InventoryHTTPHander.action_get_all_nodes_in_cluster(cluster_name)
+
+           self.make_and_send_response(200, nodes_in_cluster)
+           
+    def action_get_all_nodes_in_cluster(cluster_name):
+        all_nodes = OrderedDict()
+        clusterid, cluster = Cluster.select(name=cluster_name)
+    
+        for cluster_node in Node.clusterSubset(clusterid):
+            nodeid, node = Node.select(clusterid,name=cluster_node.name)
+            fields = Field.nodeSubset(nodeid)
+            fields = InventoryHTTPHander.unset_to_none(fields)
+
+            nodename, node_yaml = node.yaml()
+            if len(fields) > 0:
+                node_yaml['fields'] = {}
+                for field in fields:
+                    node_yaml['fields'][field.name] = field.value
+            
+            all_nodes[nodename] = node_yaml
+
+        return(json.dumps(all_nodes, indent=4))
+
+    def make_and_send_response(self, http_status_code: int, response_body: str) -> None:
+        body = response_body.encode(encoding='utf-8')
+
+        self.send_response(http_status_code)
+        self.send_header('Content-type', 'text/plain; charset=utf-8')
+        self.send_header('Content-length', len(body))
+        self.end_headers()
+            
+        self.wfile.write(body)
+
+    # Change "unset" fields to None so that 3rd party programs can understand the field is unused without checking for a magic string
+    def unset_to_none(fields):
+        if len(fields) == 0:
+            return
+        
+        for field in fields:
+            if field.value == "unset" or field.value == "unassigned":
+                field.value = None
+
+        return fields
+
+if __name__ == '__main__':
+    main()
