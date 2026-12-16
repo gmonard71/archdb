@@ -1093,11 +1093,11 @@ class Fields:
         fieldid, field = Field.select(nodeid,name=fieldname)
         Field.delete(fieldid)
 
-class Users:
-    pass
+#class Users:
+#    pass
 
-class Groups:
-    pass
+#class Groups:
+#    pass
 
 class Git:
     def scan_actions(args):
@@ -1226,8 +1226,8 @@ class DB:
             'subnets':     { 'index': 0, 'list': []},
             'ips':         { 'index': 0, 'list': []},
             'fields':      { 'index': 0, 'list': []},
-            'users':       { 'index': 0, 'list': []},
-            'groups':      { 'index': 0, 'list': []},
+           #'users':       { 'index': 0, 'list': []},
+           #'groups':      { 'index': 0, 'list': []},
         }
         self.save()
         sys.exit(0)
@@ -1236,8 +1236,8 @@ class DB:
         whole = {
             'clusters': {},
             'subnets': {},
-            'users': [],
-            'groups': [],
+           #'users': [],
+           #'groups': [],
         }
         for cluster in Cluster.iter():
             clustername, clusterdesc = cluster.yaml(full=True,clean=False)
@@ -1850,11 +1850,11 @@ class IP:
                 ips.append(IP(x))
         return ips
 
-class User:
-    pass
+#class User:
+#    pass
 
-class Group:
-    pass
+#class Group:
+#    pass
 
 class Misc:
     def scan_actions(args):
