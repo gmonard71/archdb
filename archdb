@@ -230,9 +230,10 @@ class Clusters:
     def tags_get(args):
         clusterid, cluster = Cluster.select(name=args.cluster)
         tags = cluster.yaml(clean=False)[1]['tags']
-        if tags == []: tags = ["Warning: No tag set"]
-        for tag in tags:
-            print(tag)
+        if tags == []:
+            print("Warning: No tag set")
+        else:
+            print(yaml.dump(tags),end='')
 
     def tags_set(args):
         clusterid, cluster = Cluster.select(name=args.cluster)
@@ -339,9 +340,10 @@ class Partitions:
         clusterid, cluster = Cluster.select(name=args.cluster)
         partitionid, partition = Partition.select(clusterid,name=args.partition)
         tags = partition.yaml(clean=False)[1]['tags']
-        if tags == []: tags = ["Warning: No tag set"]
-        for tag in tags:
-            print(tag)
+        if tags == []:
+            print("Warning: No tag set")
+        else:
+            print(yaml.dump(tags),end='')
 
     def tags_set(args):
         clusterid, cluster = Cluster.select(name=args.cluster)
@@ -495,9 +497,10 @@ class Nodes:
         clusterid, cluster = Cluster.select(name=args.cluster)
         nodeid, node = Node.select(clusterid,name=args.node)
         tags = node.yaml(clean=False)[1]['tags']
-        if tags == []: tags = ["Warning: No tag set"]
-        for tag in tags:
-            print(tag)
+        if tags == []:
+            print("Warning: No tag set")
+        else:
+            print(yaml.dump(tags),end='')
 
     def tags_set(args):
         clusterid, cluster = Cluster.select(name=args.cluster)
@@ -621,9 +624,10 @@ class Switches:
         clusterid, cluster = Cluster.select(name=args.cluster)
         switchid, switch = Switch.select(clusterid,name=args.switch)
         tags = switch.yaml(clean=False)[1]['tags']
-        if tags == []: tags = ["Warning: No tag set"]
-        for tag in tags:
-            print(tag)
+        if tags == []:
+            print("Warning: No tag set")
+        else:
+            print(yaml.dump(tags),end='')
 
     def tags_set(args):
         clusterid, cluster = Cluster.select(name=args.cluster)
@@ -704,9 +708,10 @@ class Ports:
         switchid, switch = Switch.select(clusterid,name=args.switch)
         portid, port = Port.select(switchid,port_number=args.port)
         tags = port.yaml(clean=False)[1]['tags']
-        if tags == []: tags = ["Warning: No tag set"]
-        for tag in tags:
-            print(tag)
+        if tags == []:
+            print("Warning: No tag set")
+        else:
+            print(yaml.dump(tags),end='')
 
     def tags_set(args):
         clusterid, cluster = Cluster.select(name=args.cluster)
@@ -913,9 +918,10 @@ class Subnets:
     def tags_get(args):
         subnetid, subnet = Subnet.select(name=args.subnet)
         tags = subnet.yaml(clean=False)[1]['tags']
-        if tags == []: tags = ["Warning: No tag set"]
-        for tag in tags:
-            print(tag)
+        if tags == []:
+            print("Warning: No tag set")
+        else:
+            print(yaml.dump(tags),end='')
 
     def tags_set(args):
         subnetid, subnet = Subnet.select(name=args.subnet)
@@ -1007,9 +1013,10 @@ class IPs:
         subnetid, subnet = Subnet.select(name=args.subnet)
         ip_id, ip = IP.select(subnetid,ip_address=args.ip)
         tags = ip.yaml(clean=False)[1]['tags']
-        if tags == []: tags = ["Warning: No tag set"]
-        for tag in tags:
-            print(tag)
+        if tags == []:
+            print("Warning: No tag set")
+        else:
+            print(yaml.dump(tags),end='')
 
     def tags_set(args):
         subnetid, subnet = Subnet.select(name=args.subnet)
