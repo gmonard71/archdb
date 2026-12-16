@@ -7,7 +7,7 @@ archdb is a python CLI to manage (small) cluster infrastructure.
 - store the infrastructure information as a yaml file
 - extract information as yaml data or simple text
 - compatible with git, you can *push*, *pull*, *diff*, or *commit* your infrastructure change to a repository
-- has notions of *clusters*, *partitions*, *nodes*, *switches*, IP addresses, etc.
+- has notions of *clusters*, *partitions*, *nodes*, *switches*, or *subnets*.
 - allows for tagging
 - provides arbitrary node field properties (dict `key: value`)
 
